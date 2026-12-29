@@ -7,6 +7,13 @@ type Person = { id: string; name: string; speaking: boolean };
 type AudioDevice = { deviceId: string; label: string };
 
 const makeCode = () => String(Math.floor(100000 + Math.random() * 900000));
+const CLOUD9_PARENT_ORIGIN = 'https://cloud9-live-graphics-studio.vercel.app';
+
+function notifyCloud9Status(connected: boolean, micOn: boolean) {
+  if (typeof window !== 'undefined' && window.parent !== window) {
+    window.parent.postMessage({ source: 'taptalk', type: 'STATUS', connected, micOn }, CLOUD9_PARENT_ORIGIN);
+  }
+}
 
 function safeDeviceLabel(device: MediaDeviceInfo, index: number, kind: 'microphone' | 'speaker') {
   return device.label || `${kind === 'microphone' ? 'Microphone' : 'Speaker'} ${index + 1}`;
@@ -31,6 +38,7 @@ export default function Home() {
 
   const roomRef = useRef<Room | null>(null);
   const audioRef = useRef<HTMLDivElement>(null);
+  const micCommandRef = useRef<(enabled: boolean) => void>(() => {});
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -49,6 +57,20 @@ export default function Home() {
       void roomRef.current?.disconnect();
       roomRef.current = null;
     };
+  }, []);
+
+  useEffect(() => {
+    notifyCloud9Status(connected, micOn);
+  }, [connected, micOn]);
+
+  useEffect(() => {
+    const onCloud9Command = (event: MessageEvent) => {
+      if (event.origin !== CLOUD9_PARENT_ORIGIN || event.source !== window.parent) return;
+      if (event.data?.source !== 'cloud9' || event.data?.type !== 'SET_MIC' || typeof event.data.enabled !== 'boolean') return;
+      micCommandRef.current(event.data.enabled);
+    };
+    window.addEventListener('message', onCloud9Command);
+    return () => window.removeEventListener('message', onCloud9Command);
   }, []);
 
   async function refreshDevices(targetRoom: Room | null) {
@@ -122,6 +144,7 @@ export default function Home() {
         setMicrophones([]);
         setSpeakers([]);
         roomRef.current = null;
+        notifyCloud9Status(false, false);
       });
 
       await room.connect(data.url, data.token);
@@ -139,28 +162,40 @@ export default function Home() {
       setError(joinError instanceof Error ? joinError.message : 'Connection failed.');
     } finally {
       setBusy(false);
+      notifyCloud9Status(!!roomRef.current, false);
     }
   }
 
-  async function toggleMic() {
+  async function setMicEnabled(enabled: boolean) {
     const room = roomRef.current;
-    if (!room || busy) return;
+    if (!room || busy || micOn === enabled) return;
     setBusy(true);
     setError('');
     try {
-      await room.startAudio();
-      const next = !micOn;
-      if (next && microphoneId) await room.switchActiveDevice('audioinput', microphoneId);
-      await room.localParticipant.setMicrophoneEnabled(next);
-      setMicOn(next);
-      if (next) await refreshDevices(room);
+      if (enabled) {
+        // Audio playback may already be unlocked by the Join button. If the
+        // browser requires another in-frame gesture, do not block mic control.
+        try { await room.startAudio(); } catch { /* Continue to the microphone permission flow. */ }
+      }
+      if (enabled && microphoneId) await room.switchActiveDevice('audioinput', microphoneId);
+      await room.localParticipant.setMicrophoneEnabled(enabled);
+      setMicOn(enabled);
+      if (enabled) await refreshDevices(room);
       refreshPeople(room);
+      notifyCloud9Status(true, enabled);
     } catch (micError) {
       setError(micError instanceof Error ? micError.message : 'Microphone access failed. Check browser permissions.');
+      notifyCloud9Status(true, micOn);
     } finally {
       setBusy(false);
     }
   }
+
+  async function toggleMic() {
+    await setMicEnabled(!micOn);
+  }
+
+  micCommandRef.current = (enabled: boolean) => { void setMicEnabled(enabled); };
 
   async function changeMicrophone(deviceId: string) {
     setMicrophoneId(deviceId);
@@ -211,6 +246,7 @@ export default function Home() {
     setMicrophoneId('');
     setSpeakerId('');
     setDeviceMessage('');
+    notifyCloud9Status(false, false);
   }
 
   async function share() {
