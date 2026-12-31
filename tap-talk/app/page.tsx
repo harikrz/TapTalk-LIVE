@@ -7,11 +7,26 @@ type Person = { id: string; name: string; speaking: boolean };
 type AudioDevice = { deviceId: string; label: string };
 
 const makeCode = () => String(Math.floor(100000 + Math.random() * 900000));
-const CLOUD9_PARENT_ORIGIN = 'https://cloud9-live-graphics-studio.vercel.app';
+function isAllowedCloud9Parent(origin: string) {
+  try {
+    const url = new URL(origin);
+    return url.protocol === 'https:' && url.hostname.endsWith('.vercel.app') && url.hostname.startsWith('cloud9-live-graphics-studio');
+  } catch {
+    return false;
+  }
+}
 
 function notifyCloud9Status(connected: boolean, micOn: boolean) {
   if (typeof window !== 'undefined' && window.parent !== window) {
-    window.parent.postMessage({ source: 'taptalk', type: 'STATUS', connected, micOn }, CLOUD9_PARENT_ORIGIN);
+    // This message is sent only to the direct parent window. Cloud9 validates
+    // both this frame's origin and window source before accepting it.
+    window.parent.postMessage({ source: 'taptalk', type: 'STATUS', connected, micOn }, '*');
+  }
+}
+
+function notifyCloud9Ready() {
+  if (typeof window !== 'undefined' && window.parent !== window) {
+    window.parent.postMessage({ source: 'taptalk', type: 'READY' }, '*');
   }
 }
 
@@ -39,6 +54,9 @@ export default function Home() {
   const roomRef = useRef<Room | null>(null);
   const audioRef = useRef<HTMLDivElement>(null);
   const micCommandRef = useRef<(enabled: boolean) => void>(() => {});
+  const busyRef = useRef(false);
+  const micOnRef = useRef(false);
+  const pendingMicCommandRef = useRef<boolean | null>(null);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -65,12 +83,24 @@ export default function Home() {
 
   useEffect(() => {
     const onCloud9Command = (event: MessageEvent) => {
-      if (event.origin !== CLOUD9_PARENT_ORIGIN || event.source !== window.parent) return;
-      if (event.data?.source !== 'cloud9' || event.data?.type !== 'SET_MIC' || typeof event.data.enabled !== 'boolean') return;
-      micCommandRef.current(event.data.enabled);
+      if (event.source !== window.parent || !isAllowedCloud9Parent(event.origin)) return;
+      if (event.data?.source !== 'cloud9') return;
+      if (event.data.type === 'PING') {
+        notifyCloud9Ready();
+        notifyCloud9Status(!!roomRef.current, micOnRef.current);
+        return;
+      }
+      if (event.data.type === 'SET_MIC' && typeof event.data.enabled === 'boolean') {
+        micCommandRef.current(event.data.enabled);
+      }
     };
     window.addEventListener('message', onCloud9Command);
-    return () => window.removeEventListener('message', onCloud9Command);
+    // A READY ping after mount helps parents that attach their load listener late.
+    const readyTimers = [0, 450, 1300].map(delay => window.setTimeout(notifyCloud9Ready, delay));
+    return () => {
+      window.removeEventListener('message', onCloud9Command);
+      readyTimers.forEach(window.clearTimeout);
+    };
   }, []);
 
   async function refreshDevices(targetRoom: Room | null) {
@@ -109,11 +139,12 @@ export default function Home() {
   }
 
   async function join(roomCode: string) {
-    if (busy || connected) return;
+    if (busyRef.current || connected) return;
     setError('');
     if (!/^\d{6}$/.test(roomCode)) { setError('Enter a valid 6-digit room code.'); return; }
     if (!name.trim()) { setError('Enter your name first.'); return; }
 
+    busyRef.current = true;
     setBusy(true);
     const room = new Room({ adaptiveStream: true, dynacast: true });
 
@@ -140,6 +171,7 @@ export default function Home() {
       room.on(RoomEvent.Disconnected, () => {
         setConnected(false);
         setMicOn(false);
+        micOnRef.current = false;
         setPeople([]);
         setMicrophones([]);
         setSpeakers([]);
@@ -159,40 +191,64 @@ export default function Home() {
       await refreshDevices(room);
     } catch (joinError) {
       await room.disconnect();
-      setError(joinError instanceof Error ? joinError.message : 'Connection failed.');
+      const message = joinError instanceof Error ? joinError.message : 'Connection failed.';
+      setError(message);
+      if (window.parent !== window) window.parent.postMessage({ source: 'taptalk', type: 'ERROR', connected: false, micOn: false, message }, '*');
     } finally {
+      busyRef.current = false;
       setBusy(false);
-      notifyCloud9Status(!!roomRef.current, false);
+      notifyCloud9Status(!!roomRef.current, micOnRef.current);
+      const pending = pendingMicCommandRef.current;
+      pendingMicCommandRef.current = null;
+      if (roomRef.current && pending !== null && pending !== micOnRef.current) {
+        window.setTimeout(() => { void setMicEnabled(pending); }, 0);
+      }
     }
   }
 
   async function setMicEnabled(enabled: boolean) {
     const room = roomRef.current;
-    if (!room || busy || micOn === enabled) return;
+    if (busyRef.current) {
+      // Do not silently drop a command arriving during join/device switching.
+      // Keep the most recent requested state and apply it when the operation ends.
+      pendingMicCommandRef.current = enabled;
+      return;
+    }
+    if (!room) return;
+    if (micOnRef.current === enabled) return;
+    busyRef.current = true;
     setBusy(true);
     setError('');
     try {
       if (enabled) {
-        // Audio playback may already be unlocked by the Join button. If the
-        // browser requires another in-frame gesture, do not block mic control.
-        try { await room.startAudio(); } catch { /* Continue to the microphone permission flow. */ }
+        try { await room.startAudio(); } catch { /* Continue to microphone permission flow. */ }
       }
       if (enabled && microphoneId) await room.switchActiveDevice('audioinput', microphoneId);
       await room.localParticipant.setMicrophoneEnabled(enabled);
+      micOnRef.current = enabled;
       setMicOn(enabled);
       if (enabled) await refreshDevices(room);
       refreshPeople(room);
       notifyCloud9Status(true, enabled);
     } catch (micError) {
       setError(micError instanceof Error ? micError.message : 'Microphone access failed. Check browser permissions.');
-      notifyCloud9Status(true, micOn);
+      notifyCloud9Status(true, micOnRef.current);
+      if (window.parent !== window) {
+        window.parent.postMessage({ source: 'taptalk', type: 'ERROR', connected: true, micOn: micOnRef.current, message: micError instanceof Error ? micError.message : 'Microphone access failed.' }, '*');
+      }
     } finally {
+      busyRef.current = false;
       setBusy(false);
+      const pending = pendingMicCommandRef.current;
+      pendingMicCommandRef.current = null;
+      if (pending !== null && pending !== micOnRef.current && roomRef.current) {
+        window.setTimeout(() => { void setMicEnabled(pending); }, 0);
+      }
     }
   }
 
   async function toggleMic() {
-    await setMicEnabled(!micOn);
+    await setMicEnabled(!micOnRef.current);
   }
 
   micCommandRef.current = (enabled: boolean) => { void setMicEnabled(enabled); };
@@ -205,6 +261,7 @@ export default function Home() {
       setDeviceMessage('Microphone selected for the next time you turn it on.');
       return;
     }
+    busyRef.current = true;
     setBusy(true);
     setDeviceMessage('Switching microphone…');
     try {
@@ -213,7 +270,11 @@ export default function Home() {
     } catch (deviceError) {
       setDeviceMessage(deviceError instanceof Error ? deviceError.message : 'Could not switch microphone.');
     } finally {
+      busyRef.current = false;
       setBusy(false);
+      const pending = pendingMicCommandRef.current;
+      pendingMicCommandRef.current = null;
+      if (pending !== null && pending !== micOnRef.current) window.setTimeout(() => { void setMicEnabled(pending); }, 0);
     }
   }
 
@@ -221,6 +282,7 @@ export default function Home() {
     setSpeakerId(deviceId);
     const room = roomRef.current;
     if (!room) return;
+    busyRef.current = true;
     setBusy(true);
     setDeviceMessage('Switching speaker…');
     try {
@@ -230,7 +292,11 @@ export default function Home() {
     } catch (deviceError) {
       setDeviceMessage(deviceError instanceof Error ? deviceError.message : 'Speaker switching is not supported by this browser.');
     } finally {
+      busyRef.current = false;
       setBusy(false);
+      const pending = pendingMicCommandRef.current;
+      pendingMicCommandRef.current = null;
+      if (pending !== null && pending !== micOnRef.current) window.setTimeout(() => { void setMicEnabled(pending); }, 0);
     }
   }
 
@@ -240,6 +306,8 @@ export default function Home() {
     if (room) await room.disconnect();
     setConnected(false);
     setMicOn(false);
+    micOnRef.current = false;
+    pendingMicCommandRef.current = null;
     setPeople([]);
     setMicrophones([]);
     setSpeakers([]);
